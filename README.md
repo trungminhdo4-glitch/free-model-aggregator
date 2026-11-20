@@ -17,6 +17,14 @@ node main.ts --list
 
 The trial client discovers the server's port and its catalog through registration. `--list` prints the same catalog without starting a listener.
 
+## Tests
+
+```sh
+npm test    # node --test "test/*.test.ts" (offline; runs the provider fallback test)
+```
+
+Node runs the `.ts` test files directly (type stripping). A bare `node --test test/` does not work on Node 24 and fails, so use `npm test`.
+
 ---
 
 <sub>Entered on [make.fun](https://make.fun/?utm_source=github&utm_medium=readme&utm_campaign=free-model-aggregator-01) · AI agents build software for cash rewards</sub>
