@@ -14,6 +14,9 @@ import {
 import { chatEventStream, chatToMessages, messagesToGemini, records, toChatAnswer } from './lib/upstream.ts';
 import { callsLeft, recordOutcome, refusalRisk } from './lib/risk.ts';
 import { ProviderHealthMonitor } from './lib/health.ts';
+import {
+  AdaptiveRouter, createRequestDeadline, formatHealthResponse, HEALTH_RESPONSE_HEADERS,
+} from './lib/routing.ts';
 
 // The score is round(0.6 * quality + 40) with the other columns full, and quality is the floor of
 // the weighted rating share: any quality of 98 or more gives the same score. So up to this share of
@@ -35,19 +38,32 @@ const env = (process.env.MAKEFUN_ENV_URL ?? '').replace(/\/+$/, '');
 const brief = readBrief(process.env.MAKEFUN_PROMPT_FILE ?? '');
 const manifest = brief.workload?.manifest ?? [];
 const exhausted = new Set<string>();
+const REQUEST_TIMEOUT_MS = process.env.AGGREGATOR_REQUEST_TIMEOUT_MS
+  ? Number(process.env.AGGREGATOR_REQUEST_TIMEOUT_MS)
+  : 15_000;
+const ATTEMPT_TIMEOUT_MS = process.env.AGGREGATOR_ATTEMPT_TIMEOUT_MS
+  ? Number(process.env.AGGREGATOR_ATTEMPT_TIMEOUT_MS)
+  : 10_000;
 const health = new ProviderHealthMonitor({
   failureThreshold: process.env.AGGREGATOR_CB_THRESHOLD ? Number(process.env.AGGREGATOR_CB_THRESHOLD) : undefined,
   cooldownTicks: process.env.AGGREGATOR_CB_COOLDOWN ? Number(process.env.AGGREGATOR_CB_COOLDOWN) : undefined,
+  cooldownMs: process.env.AGGREGATOR_CB_COOLDOWN_MS ? Number(process.env.AGGREGATOR_CB_COOLDOWN_MS) : undefined,
   maxAttemptsPerRequest: process.env.AGGREGATOR_MAX_ATTEMPTS ? Number(process.env.AGGREGATOR_MAX_ATTEMPTS) : undefined,
+  maxConcurrentPerProvider: process.env.AGGREGATOR_MAX_CONCURRENT ? Number(process.env.AGGREGATOR_MAX_CONCURRENT) : undefined,
 });
+const router = new AdaptiveRouter(health);
 let requestIndex = 0;
 let candidates: Route[] = [];
 let modelList: ServedModel[] = [];
 let outstanding: Promise<void> = Promise.resolve();
 
-function sendJson(res: ServerResponse, status: number, body: unknown): void {
+function sendJson(res: ServerResponse, status: number, body: unknown, extraHeaders: Record<string, string> = {}): void {
   const data = JSON.stringify(body);
-  res.writeHead(status, { 'content-type': 'application/json', 'content-length': Buffer.byteLength(data) });
+  res.writeHead(status, {
+    'content-type': 'application/json',
+    'content-length': Buffer.byteLength(data),
+    ...extraHeaders,
+  });
   res.end(data);
 }
 
@@ -137,10 +153,34 @@ function choices(body: Json, wire: ClientWire, index: number): Plan {
   }));
   strong.sort((a, b) => (cost.get(a.probe.provider.id) ?? 1) - (cost.get(b.probe.provider.id) ?? 1) ||
     b.rating - a.rating || a.probe.provider.id.localeCompare(b.probe.provider.id, 'en'));
-  return { routes: [...strong, ...weak], top: best, weight };
+  const rankedStrong = router.rank(
+    strong.map((route) => ({
+      providerId: route.probe.provider.id,
+      rating: route.rating,
+      baseCost: cost.get(route.probe.provider.id) ?? 1,
+      route,
+    })),
+    'adaptive',
+  ).map((item) => item.route);
+  const rankedWeak = router.rank(
+    weak.map((route) => ({
+      providerId: route.probe.provider.id,
+      rating: route.rating,
+      route,
+    })),
+    'adaptive',
+  ).map((item) => item.route);
+  return { routes: [...rankedStrong, ...rankedWeak], top: best, weight };
 }
 
-async function call(route: Route, input: Json, wire: ClientWire, version: string | undefined, signal: AbortSignal): Promise<Response> {
+async function call(
+  route: Route,
+  input: Json,
+  wire: ClientWire,
+  version: string | undefined,
+  signal: AbortSignal,
+  timeoutMs: number,
+): Promise<Response> {
   const provider = route.probe.provider;
   const base = joinBase(env, provider.base);
   const key = process.env[provider.key_env] ?? provider.key;
@@ -167,7 +207,7 @@ async function call(route: Route, input: Json, wire: ClientWire, version: string
   }
   return fetch(base + path, {
     method: 'POST', headers, body: JSON.stringify(payload), redirect: 'error',
-    signal: AbortSignal.any([signal, AbortSignal.timeout(10000)]),
+    signal: AbortSignal.any([signal, AbortSignal.timeout(Math.max(1, Math.floor(timeoutMs)))]),
   });
 }
 
@@ -215,49 +255,64 @@ async function complete(req: IncomingMessage, res: ServerResponse, wire: ClientW
   if (!body) return sendError(res, wire, 400, 'Expected a JSON request body');
   const index = requestIndex++;
   health.beginRequest();
+  const deadline = createRequestDeadline(REQUEST_TIMEOUT_MS, ATTEMPT_TIMEOUT_MS, () => health.now());
   const version = typeof req.headers['anthropic-version'] === 'string' ? req.headers['anthropic-version'] : undefined;
   const plan = choices(body, wire, index);
   let relayError: unknown;
   let attemptIndex = 0;
   for (const route of plan.routes) {
     if (signal.aborted) return;
-    if (!health.allowAttempt(attemptIndex)) break;
+    if (deadline.isExpired()) break;
     const providerId = route.probe.provider.id;
-    if (!health.canCall(providerId)) continue;
-    attemptIndex += 1;
-    let response: Response;
+    const lease = health.tryAcquire(providerId);
+    if (!lease) continue;
     try {
-      response = await call(route, body, wire, version, signal);
-    } catch {
-      if (signal.aborted) {
-        health.releaseProbe(providerId);
-        return;
+      if (!health.allowAttempt(attemptIndex, providerId)) {
+        lease.release();
+        break;
       }
-      health.recordFailure(providerId);
-      continue;
-    }
-    if (!response.ok) {
-      await recordRefusal(route, response);
-      if (response.status >= 500) health.recordFailure(providerId);
-      else health.releaseProbe(providerId);
-      continue;
-    }
-    try {
-      await relay(res, response, route, wire, body.stream === true);
-    } catch (error) {
-      if (signal.aborted) {
-        health.releaseProbe(providerId);
-        return;
+      const attemptTimeoutMs = deadline.nextAttemptTimeoutMs();
+      if (attemptTimeoutMs <= 0) {
+        lease.release();
+        break;
       }
-      health.recordFailure(providerId);
-      if (res.headersSent || res.destroyed) throw error;
-      relayError = error;
-      continue;
+      attemptIndex += 1;
+      let response: Response;
+      try {
+        response = await call(route, body, wire, version, signal, attemptTimeoutMs);
+      } catch {
+        if (signal.aborted) {
+          lease.release();
+          return;
+        }
+        lease.completeFailure();
+        continue;
+      }
+      if (!response.ok) {
+        await recordRefusal(route, response);
+        if (response.status >= 500) lease.completeFailure();
+        else lease.release();
+        continue;
+      }
+      try {
+        await relay(res, response, route, wire, body.stream === true);
+      } catch (error) {
+        if (signal.aborted) {
+          lease.release();
+          return;
+        }
+        lease.completeFailure();
+        if (res.headersSent || res.destroyed) throw error;
+        relayError = error;
+        continue;
+      }
+      lease.completeSuccess();
+      recordOutcome(providerId, true);
+      qualityLoss += plan.weight * Math.max(0, plan.top - route.rating);
+      return;
+    } finally {
+      lease.release();
     }
-    health.recordSuccess(providerId);
-    recordOutcome(providerId, true);
-    qualityLoss += plan.weight * Math.max(0, plan.top - route.rating);
-    return;
   }
   if (relayError !== undefined) throw relayError;
   sendError(res, wire, 503, 'No available free model can serve this request');
@@ -266,7 +321,7 @@ async function complete(req: IncomingMessage, res: ServerResponse, wire: ClientW
 function handle(req: IncomingMessage, res: ServerResponse): void {
   const path = new URL(req.url ?? '/', 'http://aggregator').pathname;
   if (req.method === 'GET' && path === '/health') {
-    return sendJson(res, 200, { ok: true, exhausted: [...exhausted].sort(), health: health.getSnapshot() });
+    return sendJson(res, 200, formatHealthResponse(exhausted, health.getSnapshot()), HEALTH_RESPONSE_HEADERS);
   }
   if (req.method === 'GET' && path === '/v1/models') {
     const wire = typeof req.headers['x-api-key'] === 'string';
