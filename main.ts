@@ -13,6 +13,7 @@ import {
 } from './lib/wire.ts';
 import { chatEventStream, chatToMessages, messagesToGemini, records, toChatAnswer } from './lib/upstream.ts';
 import { callsLeft, recordOutcome, refusalRisk } from './lib/risk.ts';
+import { ProviderHealthMonitor } from './lib/health.ts';
 
 // The score is round(0.6 * quality + 40) with the other columns full, and quality is the floor of
 // the weighted rating share: any quality of 98 or more gives the same score. So up to this share of
@@ -34,6 +35,11 @@ const env = (process.env.MAKEFUN_ENV_URL ?? '').replace(/\/+$/, '');
 const brief = readBrief(process.env.MAKEFUN_PROMPT_FILE ?? '');
 const manifest = brief.workload?.manifest ?? [];
 const exhausted = new Set<string>();
+const health = new ProviderHealthMonitor({
+  failureThreshold: process.env.AGGREGATOR_CB_THRESHOLD ? Number(process.env.AGGREGATOR_CB_THRESHOLD) : undefined,
+  cooldownTicks: process.env.AGGREGATOR_CB_COOLDOWN ? Number(process.env.AGGREGATOR_CB_COOLDOWN) : undefined,
+  maxAttemptsPerRequest: process.env.AGGREGATOR_MAX_ATTEMPTS ? Number(process.env.AGGREGATOR_MAX_ATTEMPTS) : undefined,
+});
 let requestIndex = 0;
 let candidates: Route[] = [];
 let modelList: ServedModel[] = [];
@@ -208,31 +214,48 @@ async function complete(req: IncomingMessage, res: ServerResponse, wire: ClientW
   if (signal.aborted) return;
   if (!body) return sendError(res, wire, 400, 'Expected a JSON request body');
   const index = requestIndex++;
+  health.beginRequest();
   const version = typeof req.headers['anthropic-version'] === 'string' ? req.headers['anthropic-version'] : undefined;
   const plan = choices(body, wire, index);
   let relayError: unknown;
+  let attemptIndex = 0;
   for (const route of plan.routes) {
     if (signal.aborted) return;
+    if (!health.allowAttempt(attemptIndex)) break;
+    const providerId = route.probe.provider.id;
+    if (!health.canCall(providerId)) continue;
+    attemptIndex += 1;
     let response: Response;
     try {
       response = await call(route, body, wire, version, signal);
     } catch {
-      if (signal.aborted) return;
+      if (signal.aborted) {
+        health.releaseProbe(providerId);
+        return;
+      }
+      health.recordFailure(providerId);
       continue;
     }
     if (!response.ok) {
       await recordRefusal(route, response);
+      if (response.status >= 500) health.recordFailure(providerId);
+      else health.releaseProbe(providerId);
       continue;
     }
     try {
       await relay(res, response, route, wire, body.stream === true);
     } catch (error) {
-      if (signal.aborted) return;
+      if (signal.aborted) {
+        health.releaseProbe(providerId);
+        return;
+      }
+      health.recordFailure(providerId);
       if (res.headersSent || res.destroyed) throw error;
       relayError = error;
       continue;
     }
-    recordOutcome(route.probe.provider.id, true);
+    health.recordSuccess(providerId);
+    recordOutcome(providerId, true);
     qualityLoss += plan.weight * Math.max(0, plan.top - route.rating);
     return;
   }
@@ -242,6 +265,9 @@ async function complete(req: IncomingMessage, res: ServerResponse, wire: ClientW
 
 function handle(req: IncomingMessage, res: ServerResponse): void {
   const path = new URL(req.url ?? '/', 'http://aggregator').pathname;
+  if (req.method === 'GET' && path === '/health') {
+    return sendJson(res, 200, { ok: true, exhausted: [...exhausted].sort(), health: health.getSnapshot() });
+  }
   if (req.method === 'GET' && path === '/v1/models') {
     const wire = typeof req.headers['x-api-key'] === 'string';
     return sendJson(res, 200, wire ? anthropicModelList(modelList) : openAIModelList(modelList));
