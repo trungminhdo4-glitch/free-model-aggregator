@@ -221,27 +221,34 @@ async function complete(req: IncomingMessage, res: ServerResponse, wire: ClientW
   let attemptIndex = 0;
   for (const route of plan.routes) {
     if (signal.aborted) return;
+    if (!health.allowAttempt(attemptIndex)) break;
     const providerId = route.probe.provider.id;
     if (!health.canCall(providerId)) continue;
-    if (!health.allowAttempt(attemptIndex)) break;
     attemptIndex += 1;
     let response: Response;
     try {
       response = await call(route, body, wire, version, signal);
     } catch {
-      if (signal.aborted) return;
+      if (signal.aborted) {
+        health.releaseProbe(providerId);
+        return;
+      }
       health.recordFailure(providerId);
       continue;
     }
     if (!response.ok) {
       await recordRefusal(route, response);
       if (response.status >= 500) health.recordFailure(providerId);
+      else health.releaseProbe(providerId);
       continue;
     }
     try {
       await relay(res, response, route, wire, body.stream === true);
     } catch (error) {
-      if (signal.aborted) return;
+      if (signal.aborted) {
+        health.releaseProbe(providerId);
+        return;
+      }
       health.recordFailure(providerId);
       if (res.headersSent || res.destroyed) throw error;
       relayError = error;

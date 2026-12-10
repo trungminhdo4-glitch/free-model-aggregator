@@ -45,6 +45,23 @@ test('ProviderHealthMonitor: circuit opens after threshold, probes in half-open,
   assert.equal(mon.getSnapshot().providers[0].currentCooldownTicks, 4);
 });
 
+test('ProviderHealthMonitor: NaN config falls back safely and releaseProbe prevents half-open deadlock', () => {
+  const mon = new ProviderHealthMonitor({ failureThreshold: Number.NaN, cooldownTicks: Number.NaN });
+  for (let i = 0; i < 3; i++) {
+    mon.beginRequest();
+    mon.recordFailure('p1');
+  }
+  assert.equal(mon.getState('p1'), 'open');
+  for (let i = 0; i < 5; i++) mon.beginRequest();
+  assert.equal(mon.canCall('p1'), true);
+  assert.equal(mon.getState('p1'), 'half-open');
+  // Simulated abort / 4xx releases probe cleanly instead of deadlocking forever
+  mon.releaseProbe('p1');
+  assert.equal(mon.canCall('p1'), true);
+  mon.recordSuccess('p1');
+  assert.equal(mon.getState('p1'), 'closed');
+});
+
 test('ProviderHealthMonitor: retry budget bounds retry amplification during cascading outages', () => {
   const mon = new ProviderHealthMonitor({
     failureThreshold: 100,

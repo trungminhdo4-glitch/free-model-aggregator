@@ -56,12 +56,16 @@ export class ProviderHealthMonitor {
   private circuitsSkipped = 0;
 
   constructor(config: HealthConfig = {}) {
-    this.failureThreshold = Math.max(1, Math.floor(config.failureThreshold ?? 3));
-    this.baseCooldownTicks = Math.max(1, Math.floor(config.cooldownTicks ?? 5));
-    this.maxCooldownTicks = Math.max(this.baseCooldownTicks, Math.floor(config.maxCooldownTicks ?? 40));
-    this.maxAttemptsPerRequest = Math.max(1, Math.floor(config.maxAttemptsPerRequest ?? 6));
-    this.retryBucketCapacity = Math.max(1, config.retryBucketCapacity ?? 20);
-    this.retryRefillPerRequest = Math.max(0, config.retryRefillPerRequest ?? 0.5);
+    const posInt = (v: number | undefined, fallback: number): number =>
+      v !== undefined && Number.isFinite(v) ? Math.max(1, Math.floor(v)) : fallback;
+    const nonNegNum = (v: number | undefined, fallback: number): number =>
+      v !== undefined && Number.isFinite(v) ? Math.max(0, v) : fallback;
+    this.failureThreshold = posInt(config.failureThreshold, 3);
+    this.baseCooldownTicks = posInt(config.cooldownTicks, 5);
+    this.maxCooldownTicks = Math.max(this.baseCooldownTicks, posInt(config.maxCooldownTicks, 40));
+    this.maxAttemptsPerRequest = posInt(config.maxAttemptsPerRequest, 6);
+    this.retryBucketCapacity = posInt(config.retryBucketCapacity, 20);
+    this.retryRefillPerRequest = nonNegNum(config.retryRefillPerRequest, 0.5);
     this.retryTokens = this.retryBucketCapacity;
   }
 
@@ -127,6 +131,14 @@ export class ProviderHealthMonitor {
     }
     this.retryTokens -= 1;
     return true;
+  }
+
+  /** Release an in-flight half-open probe when the call was aborted or returned a non-health 4xx. */
+  releaseProbe(provider: string): void {
+    const rec = this.providers.get(provider);
+    if (rec && rec.state === 'half-open' && rec.probeInFlight) {
+      rec.probeInFlight = false;
+    }
   }
 
   recordSuccess(provider: string): void {
