@@ -81,7 +81,7 @@ test(`disconnect during ${mode} cancels the provider, skips queued work and leav
     const client = request(`http://127.0.0.1:${port}/v1/chat/completions`, {
       method: 'POST', headers: {
         'content-type': 'application/json',
-        ...(marker === 'queued' ? { expect: '100-continue' } : {}),
+        ...(marker === 'queued' ? { expect: '100-continue', 'content-length': Buffer.byteLength(payload(marker)) } : {}),
       },
     });
     client.on('error', () => { /* An intentional disconnect reports ECONNRESET. */ });
@@ -100,8 +100,8 @@ test(`disconnect during ${mode} cancels the provider, skips queued work and leav
   // Node sends 100 Continue and dispatches the request handler synchronously,
   // proving the queued request reached the server before we disconnect it.
   await once(queued, 'continue');
-  queued.end(payload('queued'));
-  await once(queued, 'finish');
+  // Abort before uploading the advertised body. A fully uploaded request can
+  // start before the server observes the socket close on another connection.
   const queuedClosed = new Promise<void>((resolve) => queued.once('close', resolve));
   queued.destroy();
   await queuedClosed;
