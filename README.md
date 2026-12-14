@@ -47,6 +47,12 @@ streams. This releases local work and lets the next request run; it cannot undo
 provider-side computation or guarantee that an already accepted call consumes
 no quota. Normal completed responses do not cancel subsequent requests.
 
+A request's body is read when its turn in the queue comes. A client that stalls
+its upload for more than 10 seconds between chunks (`AGGREGATOR_BODY_TIMEOUT_MS`)
+gets `408` and the next request runs; a body over 32 MiB
+(`AGGREGATOR_MAX_BODY_BYTES`) gets `413`. Both responses close the connection.
+Malformed or non-object JSON gets `400`.
+
 ## Offline development and tests
 
 No package installation, provider key, or trial access is needed for the tests:

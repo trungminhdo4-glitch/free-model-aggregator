@@ -106,25 +106,56 @@ function sendJson(res: ServerResponse, status: number, body: unknown): void {
 }
 
 function sendError(res: ServerResponse, wire: ClientWire, status: number, message: string): void {
-  const type = status === 400 ? 'invalid_request_error' : status === 404 ? 'not_found_error' : 'overloaded_error';
+  const type = status === 404 ? 'not_found_error' : status < 500 ? 'invalid_request_error' : 'overloaded_error';
   sendJson(res, status, wire === 'anthropic' ? anthropicError(type, message) : openAIError(message, type, null));
 }
 
-async function readBody(req: IncomingMessage): Promise<Json | null> {
+function positiveInt(value: string | undefined, fallback: number): number {
+  const parsed = Number(value);
+  return value && Number.isFinite(parsed) && parsed >= 1 ? Math.floor(parsed) : fallback;
+}
+
+// Requests run one at a time and the body is read inside that queue, so a client that stalls its
+// upload would hold every later request until Node's own 300 s request timeout. It gets this long
+// between body chunks instead, then 408.
+const BODY_TIMEOUT_MS = positiveInt(process.env.AGGREGATOR_BODY_TIMEOUT_MS, 10_000);
+const MAX_BODY_BYTES = positiveInt(process.env.AGGREGATOR_MAX_BODY_BYTES, 32 * 1024 * 1024);
+
+type BodyResult = { body: Json } | { status: number; message: string };
+
+async function readBody(req: IncomingMessage): Promise<BodyResult> {
+  const tooLarge = { status: 413, message: 'Request body exceeds ' + MAX_BODY_BYTES + ' bytes' };
+  if (Number(req.headers['content-length']) > MAX_BODY_BYTES) return tooLarge;
   const chunks: Buffer[] = [];
   let size = 0;
-  for await (const chunk of req) {
-    const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-    size += buffer.length;
-    if (size > 32 * 1024 * 1024) return null;
-    chunks.push(buffer);
+  // Read by hand so that waiting can stop without destroying the socket, which the error
+  // response still needs. Promise.race keeps a late rejection of the abandoned read handled.
+  const reader = req[Symbol.asyncIterator]();
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    for (;;) {
+      const idle = new Promise<'idle'>((resolve) => { timer = setTimeout(resolve, BODY_TIMEOUT_MS, 'idle'); });
+      const next = await Promise.race([reader.next(), idle]);
+      clearTimeout(timer);
+      if (next === 'idle') return { status: 408, message: 'Request body stalled for ' + BODY_TIMEOUT_MS + ' ms' };
+      if (next.done) break;
+      const buffer = Buffer.isBuffer(next.value) ? next.value : Buffer.from(next.value);
+      size += buffer.length;
+      if (size > MAX_BODY_BYTES) return tooLarge;
+      chunks.push(buffer);
+    }
+  } catch {
+    return { status: 400, message: 'Expected a JSON request body' };
+  } finally {
+    clearTimeout(timer);
   }
   try {
     const value: unknown = JSON.parse(Buffer.concat(chunks).toString('utf8'));
-    return isRecord(value) ? value : null;
+    if (isRecord(value)) return { body: value };
   } catch {
-    return null;
+    // Reported below like any other non-object body.
   }
+  return { status: 400, message: 'Expected a JSON request body' };
 }
 
 function requirements(body: Json, index: number): Requirement {
@@ -263,9 +294,14 @@ async function relay(res: ServerResponse, response: Response, route: Route, wire
 }
 
 async function complete(req: IncomingMessage, res: ServerResponse, wire: ClientWire, signal: AbortSignal): Promise<void> {
-  const body = await readBody(req);
+  const read = await readBody(req);
   if (signal.aborted) return;
-  if (!body) return sendError(res, wire, 400, 'Expected a JSON request body');
+  if (!('body' in read)) {
+    // The unread rest of the upload must not be parsed as a next request on this connection.
+    if (read.status !== 400) res.setHeader('connection', 'close');
+    return sendError(res, wire, read.status, read.message);
+  }
+  const body = read.body;
   const index = requestIndex++;
   health.beginRequest();
   const version = typeof req.headers['anthropic-version'] === 'string' ? req.headers['anthropic-version'] : undefined;
