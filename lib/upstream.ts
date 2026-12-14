@@ -61,12 +61,21 @@ export function chatToMessages(body: Json, model: string): Json {
   const toolChoice = typeof tool === 'string' ? { type: 'tool', name: tool }
     : body.tool_choice === 'required' ? { type: 'any' }
       : body.tool_choice === 'none' ? { type: 'none' } : undefined;
+  // OpenAI accepts null for its optional fields and clients send it; Anthropic and Gemini refuse
+  // null where they expect a number or a list, so only real values are passed on.
+  const stop = (typeof body.stop === 'string' ? [body.stop] : Array.isArray(body.stop) ? body.stop : [])
+    .filter((value): value is string => typeof value === 'string' && value !== '');
   return {
-    model, messages, stream: body.stream === true, max_tokens: body.max_tokens ?? body.max_completion_tokens ?? 1024,
+    model, messages, stream: body.stream === true,
+    max_tokens: numberOr(body.max_tokens) ?? numberOr(body.max_completion_tokens) ?? 1024,
     system: system.length ? system : undefined, tools: tools.length ? tools : undefined,
-    stop_sequences: typeof body.stop === 'string' ? [body.stop] : body.stop,
-    temperature: body.temperature, top_p: body.top_p, tool_choice: toolChoice,
+    stop_sequences: stop.length ? stop : undefined,
+    temperature: numberOr(body.temperature), top_p: numberOr(body.top_p), tool_choice: toolChoice,
   };
+}
+
+function numberOr(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
 }
 
 export function messagesToGemini(body: Json, format: unknown): Json {
