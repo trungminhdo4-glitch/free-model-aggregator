@@ -42,14 +42,15 @@ const health = new ProviderHealthMonitor({
 });
 // A provider gets this long to answer with headers, and then this long between body chunks. A
 // single deadline over the whole exchange cut healthy long streams (and slow JSON bodies) short.
-const HEADERS_TIMEOUT_MS = positiveMs(process.env.AGGREGATOR_HEADERS_TIMEOUT_MS, 10_000);
-const IDLE_TIMEOUT_MS = positiveMs(process.env.AGGREGATOR_IDLE_TIMEOUT_MS, 10_000);
+const HEADERS_TIMEOUT_MS = positiveInt(process.env.AGGREGATOR_HEADERS_TIMEOUT_MS, 10_000);
+const IDLE_TIMEOUT_MS = positiveInt(process.env.AGGREGATOR_IDLE_TIMEOUT_MS, 10_000);
 let requestIndex = 0;
 let candidates: Route[] = [];
 let modelList: ServedModel[] = [];
 let outstanding: Promise<void> = Promise.resolve();
 
-function positiveMs(value: string | undefined, fallback: number): number {
+// A positive whole number from an environment variable; anything else (unset, NaN, < 1) is the default.
+function positiveInt(value: string | undefined, fallback: number): number {
   const parsed = Number(value);
   return value && Number.isFinite(parsed) && parsed >= 1 ? Math.floor(parsed) : fallback;
 }
@@ -108,11 +109,6 @@ function sendJson(res: ServerResponse, status: number, body: unknown): void {
 function sendError(res: ServerResponse, wire: ClientWire, status: number, message: string): void {
   const type = status === 404 ? 'not_found_error' : status < 500 ? 'invalid_request_error' : 'overloaded_error';
   sendJson(res, status, wire === 'anthropic' ? anthropicError(type, message) : openAIError(message, type, null));
-}
-
-function positiveInt(value: string | undefined, fallback: number): number {
-  const parsed = Number(value);
-  return value && Number.isFinite(parsed) && parsed >= 1 ? Math.floor(parsed) : fallback;
 }
 
 // Requests run one at a time and the body is read inside that queue, so a client that stalls its
