@@ -31,6 +31,8 @@ empty provider catalog and makes no network requests.
   fallback to providers offering that model.
 - An explicit model that `GET /v1/models` does not list (unknown or not free)
   gets `404` (`model_not_found` / `not_found_error`) without a provider call.
+- A request whose `messages` is missing, empty, or holds an entry without a
+  `role` gets `400` without a provider call.
 
 Requests are processed serially. A provider must send its response headers
 within 10 seconds (`AGGREGATOR_HEADERS_TIMEOUT_MS`) and may then pause for at

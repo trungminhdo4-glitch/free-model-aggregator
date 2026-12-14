@@ -304,6 +304,13 @@ async function complete(req: IncomingMessage, res: ServerResponse, wire: ClientW
   const body = read.body;
   const index = requestIndex++;
   health.beginRequest();
+  // A request without a usable message list is refused by every provider (each refusal a counted
+  // call) and would end in a 503 that invites a retry; it is the client's error, so 400 at once.
+  const messages = body.messages;
+  if (!Array.isArray(messages) || messages.length === 0 ||
+    !messages.every((message) => isRecord(message) && typeof message.role === 'string')) {
+    return sendError(res, wire, 400, 'messages must be a non-empty list of objects that each have a role');
+  }
   // An explicit model this aggregator does not serve (unknown, or not free) can never succeed, so it
   // is a permanent 404 as OpenAI and Anthropic answer it, not a 503 that invites a retry. It still
   // takes its place in the request order above, as the 503 did.
