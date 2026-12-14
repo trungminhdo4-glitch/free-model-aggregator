@@ -304,6 +304,15 @@ async function complete(req: IncomingMessage, res: ServerResponse, wire: ClientW
   const body = read.body;
   const index = requestIndex++;
   health.beginRequest();
+  // An explicit model this aggregator does not serve (unknown, or not free) can never succeed, so it
+  // is a permanent 404 as OpenAI and Anthropic answer it, not a 503 that invites a retry. It still
+  // takes its place in the request order above, as the 503 did.
+  if (typeof body.model === 'string' && body.model !== 'auto' && !modelList.some((model) => model.id === body.model)) {
+    const message = `The model '${body.model}' does not exist or is not a free model this aggregator serves`;
+    return sendJson(res, 404, wire === 'anthropic'
+      ? anthropicError('not_found_error', message)
+      : openAIError(message, 'invalid_request_error', 'model_not_found'));
+  }
   const version = typeof req.headers['anthropic-version'] === 'string' ? req.headers['anthropic-version'] : undefined;
   const plan = choices(body, wire, index);
   let relayError: unknown;
