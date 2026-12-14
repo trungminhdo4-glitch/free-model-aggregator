@@ -59,9 +59,16 @@ function positiveMs(value: string | undefined, fallback: number): number {
 async function fetchWithTimeouts(url: string, init: RequestInit, signal: AbortSignal): Promise<Response> {
   const attempt = new AbortController();
   let timer: NodeJS.Timeout | undefined;
+  let body: TransformStreamDefaultController<Uint8Array> | undefined;
   const arm = (ms: number, phase: string) => {
     clearTimeout(timer);
-    timer = setTimeout(() => attempt.abort(new DOMException('Provider sent nothing for ' + ms + ' ms ' + phase, 'TimeoutError')), ms);
+    timer = setTimeout(() => {
+      const reason = new DOMException('Provider sent nothing for ' + ms + ' ms ' + phase, 'TimeoutError');
+      attempt.abort(reason);
+      // Fail the relayed body directly: whether aborting fetch also errors a body that is already
+      // being piped differs between Node releases (Node 22 left a stalled stream open in CI).
+      body?.error(reason);
+    }, ms);
     timer.unref();
   };
   arm(HEADERS_TIMEOUT_MS, 'before its headers');
@@ -78,6 +85,9 @@ async function fetchWithTimeouts(url: string, init: RequestInit, signal: AbortSi
   }
   arm(IDLE_TIMEOUT_MS, 'in its body');
   const watched = response.body.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
+    start(controller) {
+      body = controller;
+    },
     transform(chunk, controller) {
       arm(IDLE_TIMEOUT_MS, 'in its body');
       controller.enqueue(chunk);
