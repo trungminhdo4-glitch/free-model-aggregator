@@ -30,9 +30,13 @@ empty provider catalog and makes no network requests.
 - `model: "auto"` selects an eligible free route; an explicit model limits
   fallback to providers offering that model.
 
-Requests are processed serially. A provider call retains its existing 10-second
-deadline; refusals, connection failures, and malformed buffered responses can
-fall back to the next eligible route before response headers are sent. Once a
+Requests are processed serially. A provider must send its response headers
+within 10 seconds (`AGGREGATOR_HEADERS_TIMEOUT_MS`) and may then pause for at
+most 10 seconds between body chunks (`AGGREGATOR_IDLE_TIMEOUT_MS`). There is no
+cap on the total length of a response, so a long but steady stream is relayed
+whole; invalid values fall back to the defaults. Refusals, connection failures,
+timeouts, and malformed buffered responses can fall back to the next eligible
+route before response headers are sent. Once a
 stream has started, a failure terminates that stream rather than mixing answers
 from different providers.
 
@@ -54,7 +58,8 @@ npm test
 The test command runs `node --test "test/*.test.ts"`. Local HTTP fixtures provide
 synthetic catalogs and responses. Tests exercise malformed-response fallback,
 client cancellation before headers, during a JSON body, and during an SSE stream,
-skipped canceled queue entries, and recovery of the next request. The fixture
+skipped canceled queue entries, recovery of the next request, and the headers
+and idle timeouts (slow but steady bodies pass, stalled ones fall back or end). The fixture
 processes set their own loopback environment URL; they do not call real model
 providers. Node must be allowed to open local loopback sockets.
 

@@ -40,10 +40,64 @@ const health = new ProviderHealthMonitor({
   cooldownTicks: process.env.AGGREGATOR_CB_COOLDOWN ? Number(process.env.AGGREGATOR_CB_COOLDOWN) : undefined,
   maxAttemptsPerRequest: process.env.AGGREGATOR_MAX_ATTEMPTS ? Number(process.env.AGGREGATOR_MAX_ATTEMPTS) : undefined,
 });
+// A provider gets this long to answer with headers, and then this long between body chunks. A
+// single deadline over the whole exchange cut healthy long streams (and slow JSON bodies) short.
+const HEADERS_TIMEOUT_MS = positiveMs(process.env.AGGREGATOR_HEADERS_TIMEOUT_MS, 10_000);
+const IDLE_TIMEOUT_MS = positiveMs(process.env.AGGREGATOR_IDLE_TIMEOUT_MS, 10_000);
 let requestIndex = 0;
 let candidates: Route[] = [];
 let modelList: ServedModel[] = [];
 let outstanding: Promise<void> = Promise.resolve();
+
+function positiveMs(value: string | undefined, fallback: number): number {
+  const parsed = Number(value);
+  return value && Number.isFinite(parsed) && parsed >= 1 ? Math.floor(parsed) : fallback;
+}
+
+// Aborts the exchange when the provider sends no headers within HEADERS_TIMEOUT_MS, or no body
+// bytes for IDLE_TIMEOUT_MS once it has. The returned response carries the watched body.
+async function fetchWithTimeouts(url: string, init: RequestInit, signal: AbortSignal): Promise<Response> {
+  const attempt = new AbortController();
+  let timer: NodeJS.Timeout | undefined;
+  let body: TransformStreamDefaultController<Uint8Array> | undefined;
+  const arm = (ms: number, phase: string) => {
+    clearTimeout(timer);
+    timer = setTimeout(() => {
+      const reason = new DOMException('Provider sent nothing for ' + ms + ' ms ' + phase, 'TimeoutError');
+      attempt.abort(reason);
+      // Fail the relayed body directly: whether aborting fetch also errors a body that is already
+      // being piped differs between Node releases (Node 22 left a stalled stream open in CI).
+      body?.error(reason);
+    }, ms);
+    timer.unref();
+  };
+  arm(HEADERS_TIMEOUT_MS, 'before its headers');
+  let response: Response;
+  try {
+    response = await fetch(url, { ...init, signal: AbortSignal.any([signal, attempt.signal]) });
+  } catch (error) {
+    clearTimeout(timer);
+    throw error;
+  }
+  if (!response.body) {
+    clearTimeout(timer);
+    return response;
+  }
+  arm(IDLE_TIMEOUT_MS, 'in its body');
+  const watched = response.body.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
+    start(controller) {
+      body = controller;
+    },
+    transform(chunk, controller) {
+      arm(IDLE_TIMEOUT_MS, 'in its body');
+      controller.enqueue(chunk);
+    },
+    flush() {
+      clearTimeout(timer);
+    },
+  }));
+  return new Response(watched, { status: response.status, statusText: response.statusText, headers: response.headers });
+}
 
 function sendJson(res: ServerResponse, status: number, body: unknown): void {
   const data = JSON.stringify(body);
@@ -165,10 +219,9 @@ async function call(route: Route, input: Json, wire: ClientWire, version: string
       payload = messagesToGemini(messages, input.response_format);
     }
   }
-  return fetch(base + path, {
+  return fetchWithTimeouts(base + path, {
     method: 'POST', headers, body: JSON.stringify(payload), redirect: 'error',
-    signal: AbortSignal.any([signal, AbortSignal.timeout(10000)]),
-  });
+  }, signal);
 }
 
 async function recordRefusal(route: Route, response: Response): Promise<void> {
