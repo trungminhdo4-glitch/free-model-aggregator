@@ -42,7 +42,7 @@ export function openAIModelList(models: readonly ServedModel[]): Json {
   };
 }
 
-/** GET /v1/models on an Anthropic-shaped request (an x-api-key header): Anthropic's model list shape. */
+/** GET /v1/models on an Anthropic-shaped request (an x-api-key or anthropic-version header): Anthropic's model list shape. */
 export function anthropicModelList(models: readonly ServedModel[]): Json {
   return {
     data: models.map((m) => ({ type: 'model', id: m.id, display_name: m.display_name, created_at: FIXED_ANTHROPIC_CREATED_AT })),

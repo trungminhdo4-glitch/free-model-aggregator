@@ -363,8 +363,10 @@ function handle(req: IncomingMessage, res: ServerResponse): void {
     return sendJson(res, 200, { ok: true, exhausted: [...exhausted].sort(), health: health.getSnapshot() });
   }
   if (req.method === 'GET' && path === '/v1/models') {
-    const wire = typeof req.headers['x-api-key'] === 'string';
-    return sendJson(res, 200, wire ? anthropicModelList(modelList) : openAIModelList(modelList));
+    // Anthropic's SDK always sends anthropic-version and sends x-api-key only with an API key (a
+    // bearer token goes in Authorization); OpenAI's SDK sends neither.
+    const anthropic = typeof req.headers['x-api-key'] === 'string' || typeof req.headers['anthropic-version'] === 'string';
+    return sendJson(res, 200, anthropic ? anthropicModelList(modelList) : openAIModelList(modelList));
   }
   const wire = path === '/v1/messages' ? 'anthropic' : 'openai';
   if (req.method !== 'POST' || (path !== '/v1/messages' && path !== '/v1/chat/completions')) {

@@ -24,7 +24,9 @@ empty provider catalog and makes no network requests.
 
 ## Client APIs and request lifecycle
 
-- `GET /v1/models` lists eligible discovered models.
+- `GET /v1/models` lists eligible discovered models, in Anthropic's shape when
+  the request carries `x-api-key` or `anthropic-version`, otherwise in OpenAI's.
+- `GET /health` reports exhausted providers and the circuit breaker state.
 - `POST /v1/chat/completions` accepts the OpenAI chat wire format.
 - `POST /v1/messages` accepts the Anthropic messages wire format.
 - `model: "auto"` selects an eligible free route; an explicit model limits
@@ -54,6 +56,23 @@ its upload for more than 10 seconds between chunks (`AGGREGATOR_BODY_TIMEOUT_MS`
 gets `408` and the next request runs; a body over 32 MiB
 (`AGGREGATOR_MAX_BODY_BYTES`) gets `413`. Both responses close the connection.
 Malformed or non-object JSON gets `400`.
+
+## Configuration
+
+All settings are optional environment variables; fractions are rounded down.
+A value that is not a number falls back to the default. Below 1, the timeout
+and size settings fall back to the default too, while the `AGGREGATOR_CB_*`
+and `AGGREGATOR_MAX_ATTEMPTS` settings are raised to 1.
+
+| Variable | Default | Effect |
+|---|---|---|
+| `AGGREGATOR_HEADERS_TIMEOUT_MS` | 10000 | Wait for a provider's response headers |
+| `AGGREGATOR_IDLE_TIMEOUT_MS` | 10000 | Longest pause between a provider's body chunks |
+| `AGGREGATOR_BODY_TIMEOUT_MS` | 10000 | Longest pause in a client's upload before `408` |
+| `AGGREGATOR_MAX_BODY_BYTES` | 33554432 | Largest client body before `413` (32 MiB) |
+| `AGGREGATOR_CB_THRESHOLD` | 3 | Consecutive provider failures that open its circuit |
+| `AGGREGATOR_CB_COOLDOWN` | 5 | Requests an open circuit waits before one probe (doubles on failed probes, up to 40) |
+| `AGGREGATOR_MAX_ATTEMPTS` | 6 | Provider attempts per client request |
 
 ## Offline development and tests
 
