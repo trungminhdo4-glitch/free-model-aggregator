@@ -260,8 +260,12 @@ export async function* anthropicEventsFromOpenAI(upstream: ReadableStream<Uint8A
   /** The stop reason a finish_reason named, held until the stream's usage chunk has arrived. */
   let pendingStop: string | null = null;
   let textIndex = -1;
+  /** The one block that is open: Anthropic streams open and close blocks strictly one after another. */
+  let openIndex = -1;
   let nextIndex = 0;
-  const toolIndexes = new Map<number, number>();
+  /** Upstream tool call (by index, or by id when a server omits the index) to its block index. */
+  const toolIndexes = new Map<number | string, number>();
+  let lastTool: number | string | null = null;
   let inputTokens = 0;
   let outputTokens = 0;
 
@@ -285,14 +289,11 @@ export async function* anthropicEventsFromOpenAI(upstream: ReadableStream<Uint8A
     ];
   };
   const closeEvents = (): string[] => {
-    const out: string[] = [];
-    if (textIndex !== -1) {
-      out.push(sseEvent('content_block_stop', { type: 'content_block_stop', index: textIndex }));
-      textIndex = -1;
-    }
-    for (const index of [...toolIndexes.values()].sort((a, b) => a - b)) out.push(sseEvent('content_block_stop', { type: 'content_block_stop', index }));
-    toolIndexes.clear();
-    return out;
+    if (openIndex === -1) return [];
+    const index = openIndex;
+    openIndex = -1;
+    textIndex = -1;
+    return [sseEvent('content_block_stop', { type: 'content_block_stop', index })];
   };
   const finishEvents = (stopReason: string): string[] => {
     if (finished) return [];
@@ -333,7 +334,9 @@ export async function* anthropicEventsFromOpenAI(upstream: ReadableStream<Uint8A
       out.push(...startEvents());
       if (typeof delta.content === 'string' && delta.content !== '') {
         if (textIndex === -1) {
+          out.push(...closeEvents());
           textIndex = nextIndex;
+          openIndex = textIndex;
           nextIndex += 1;
           out.push(sseEvent('content_block_start', { type: 'content_block_start', index: textIndex, content_block: { type: 'text', text: '' } }));
         }
@@ -342,15 +345,17 @@ export async function* anthropicEventsFromOpenAI(upstream: ReadableStream<Uint8A
       const calls = Array.isArray(delta.tool_calls) ? delta.tool_calls : [];
       for (const call of calls) {
         if (!isRecord(call)) continue;
-        const upstreamIndex = typeof call.index === 'number' ? call.index : toolIndexes.size;
+        // Without an index, a new id starts a call and anything else continues the latest one.
+        const id = typeof call.id === 'string' && call.id !== '' ? call.id : null;
+        const upstreamIndex = typeof call.index === 'number' ? call.index
+          : id !== null && !toolIndexes.has('id:' + id) ? 'id:' + id : lastTool ?? 'id:';
+        lastTool = upstreamIndex;
         let index = toolIndexes.get(upstreamIndex);
         if (index === undefined) {
-          if (textIndex !== -1) {
-            out.push(sseEvent('content_block_stop', { type: 'content_block_stop', index: textIndex }));
-            textIndex = -1;
-          }
+          out.push(...closeEvents());
           index = nextIndex;
           nextIndex += 1;
+          openIndex = index;
           toolIndexes.set(upstreamIndex, index);
           const fn = isRecord(call.function) ? call.function : {};
           out.push(
@@ -367,6 +372,8 @@ export async function* anthropicEventsFromOpenAI(upstream: ReadableStream<Uint8A
           );
         }
         const fn = isRecord(call.function) ? call.function : {};
+        // Servers send each call's arguments before the next call starts. One that went back to an
+        // earlier, already closed call would still get its arguments delivered to that block.
         if (typeof fn.arguments === 'string' && fn.arguments !== '') {
           out.push(sseEvent('content_block_delta', { type: 'content_block_delta', index, delta: { type: 'input_json_delta', partial_json: fn.arguments } }));
         }
