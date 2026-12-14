@@ -269,7 +269,8 @@ async function complete(req: IncomingMessage, res: ServerResponse, wire: ClientW
     try {
       if (!health.allowAttempt(attemptIndex, providerId)) {
         lease.release();
-        break;
+        if (health.hasReachedAttemptCap(attemptIndex)) break;
+        continue;
       }
       const attemptTimeoutMs = deadline.nextAttemptTimeoutMs();
       if (attemptTimeoutMs <= 0) {

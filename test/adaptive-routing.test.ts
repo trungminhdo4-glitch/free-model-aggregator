@@ -334,3 +334,23 @@ test('Deterministic offline simulation harness: reproducible across seeds and ad
   assert.ok(burst.get('adaptive')!.wastedCalls < burst.get('circuit-breaker')!.wastedCalls * 0.15);
   assert.ok(burst.get('adaptive')!.jainsFairnessIndex > burst.get('static')!.jainsFairnessIndex);
 });
+
+test('per-provider retry bucket exhaustion skips only that provider and preserves attempt-cap distinction', () => {
+  const health = new ProviderHealthMonitor({
+    maxAttemptsPerRequest: 4,
+    providerRetryBucketCapacity: 1,
+    providerRetryRefillPerRequest: 0,
+    retryBucketCapacity: 10,
+    retryRefillPerRequest: 0,
+  });
+  health.beginRequest();
+  // Exhaust p2's per-provider retry bucket
+  assert.equal(health.allowAttempt(1, 'p2'), true);
+  assert.equal(health.allowAttempt(1, 'p2'), false);
+  assert.equal(health.hasReachedAttemptCap(1), false);
+  // Healthy p3 still has its isolated retry token available
+  assert.equal(health.allowAttempt(1, 'p3'), true);
+  // Reaching the global per-request attempt cap triggers hasReachedAttemptCap
+  assert.equal(health.hasReachedAttemptCap(4), true);
+  assert.equal(health.allowAttempt(4, 'p3'), false);
+});

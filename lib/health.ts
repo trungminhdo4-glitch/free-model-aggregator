@@ -334,6 +334,11 @@ export class ProviderHealthMonitor {
     return false;
   }
 
+  /** Return true when attemptIndex has reached the per-request attempt cap. */
+  hasReachedAttemptCap(attemptIndex: number): boolean {
+    return attemptIndex >= this.maxAttemptsPerRequest;
+  }
+
   /**
    * Consume retry budget for attemptIndex (0 = primary attempt, >= 1 = retry).
    * When `provider` is given, enforces per-provider isolated retry budget so one
