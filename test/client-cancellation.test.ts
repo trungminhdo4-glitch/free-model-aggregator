@@ -121,7 +121,10 @@ test(`disconnect during ${mode} cancels the provider, skips queued work and leav
   });
   assert.equal(recovered.status, 200);
   assert.deepEqual(await recovered.json(), answer);
-  assert.deepEqual(requests, ['a:active', 'a:recovery']);
+  // Once provider a has answered (a body or a stream started), that call was served and counts even
+  // though the client went away: its next call is its second, which an unknown provider may refuse,
+  // so the recovery goes to b. Without headers a never answered, and a stays first.
+  assert.deepEqual(requests, ['a:active', mode === 'headers' ? 'a:recovery' : 'b:recovery']);
   assert.equal(stderr, '');
   done = true;
   assert.deepEqual(await exited, [0, null]);
