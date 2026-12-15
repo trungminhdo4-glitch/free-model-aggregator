@@ -343,6 +343,9 @@ async function complete(req: IncomingMessage, res: ServerResponse, wire: ClientW
       else health.releaseProbe(providerId);
       continue;
     }
+    // The provider served and counted this call even if the relay below fails or the client hangs up,
+    // so lib/risk.ts must see it now, or every later call of this provider is numbered one too low.
+    recordOutcome(providerId, true);
     try {
       await relay(res, response, route, wire, body.stream === true);
     } catch (error) {
@@ -356,7 +359,6 @@ async function complete(req: IncomingMessage, res: ServerResponse, wire: ClientW
       continue;
     }
     health.recordSuccess(providerId);
-    recordOutcome(providerId, true);
     qualityLoss += plan.weight * Math.max(0, plan.top - route.rating);
     return;
   }
