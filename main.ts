@@ -13,6 +13,7 @@ import {
 } from './lib/wire.ts';
 import { chatEventStream, chatToMessages, messagesToGemini, records, toChatAnswer } from './lib/upstream.ts';
 import { callsLeft, recordOutcome, refusalRisk } from './lib/risk.ts';
+import { CircuitBreaker, redactSecrets } from './lib/circuit-breaker.ts';
 
 // The score is round(0.6 * quality + 40) with the other columns full, and quality is the floor of
 // the weighted rating share: any quality of 98 or more gives the same score. So up to this share of
@@ -34,6 +35,8 @@ const env = (process.env.MAKEFUN_ENV_URL ?? '').replace(/\/+$/, '');
 const brief = readBrief(process.env.MAKEFUN_PROMPT_FILE ?? '');
 const manifest = brief.workload?.manifest ?? [];
 const exhausted = new Set<string>();
+const breaker = new CircuitBreaker();
+const knownSecrets = new Set<string>();
 let requestIndex = 0;
 let candidates: Route[] = [];
 let modelList: ServedModel[] = [];
@@ -82,7 +85,9 @@ function requirements(body: Json, index: number): Requirement {
 }
 
 function eligible(route: Route, needs: Requirement, client: ClientWire): boolean {
-  return !exhausted.has(route.probe.provider.id) &&
+  const providerId = route.probe.provider.id;
+  return !exhausted.has(providerId) &&
+    breaker.canAttempt(providerId) &&
     !(client === 'openai' && needs.json && route.probe.provider.wire === 'anthropic') &&
     meetsRequirements(needs, route.capabilities);
 }
@@ -175,7 +180,15 @@ async function recordRefusal(route: Route, response: Response): Promise<void> {
   if (counted) recordOutcome(route.probe.provider.id, false);
   const terminal = response.status === 401 || response.status === 403 ||
     (response.status === 402 || response.status === 429) && /free-tier budget is spent|\bis out$/i.test(message);
-  if (terminal) exhausted.add(route.probe.provider.id);
+  if (terminal) {
+    exhausted.add(route.probe.provider.id);
+  } else {
+    breaker.recordFailure(route.probe.provider.id, {
+      status: response.status,
+      retryAfterHeader: response.headers.get('retry-after'),
+      reason: typeof error.code === 'string' ? error.code : undefined,
+    });
+  }
 }
 
 async function relay(res: ServerResponse, response: Response, route: Route, wire: ClientWire, stream: boolean): Promise<void> {
@@ -208,10 +221,13 @@ async function complete(req: IncomingMessage, res: ServerResponse, wire: ClientW
   const plan = choices(body, wire, index);
   let relayError: unknown;
   for (const route of plan.routes) {
+    const providerId = route.probe.provider.id;
+    if (!breaker.beginAttempt(providerId)) continue;
     let response: Response;
     try {
       response = await call(route, body, wire, version);
     } catch {
+      breaker.recordFailure(providerId, { reason: 'network_error' });
       continue;
     }
     if (!response.ok) {
@@ -221,11 +237,13 @@ async function complete(req: IncomingMessage, res: ServerResponse, wire: ClientW
     try {
       await relay(res, response, route, wire, body.stream === true);
     } catch (error) {
+      breaker.recordFailure(providerId, { reason: 'relay_error' });
       if (res.headersSent || res.destroyed) throw error;
       relayError = error;
       continue;
     }
-    recordOutcome(route.probe.provider.id, true);
+    breaker.recordSuccess(providerId);
+    recordOutcome(providerId, true);
     qualityLoss += plan.weight * Math.max(0, plan.top - route.rating);
     return;
   }
@@ -244,7 +262,7 @@ function handle(req: IncomingMessage, res: ServerResponse): void {
     return sendError(res, wire, 404, 'Unknown API route');
   }
   outstanding = outstanding.then(() => complete(req, res, wire)).catch((error: Error) => {
-    process.stderr.write('Provider relay failed: ' + error.message + '\n');
+    process.stderr.write('Provider relay failed: ' + redactSecrets(error.message, knownSecrets) + '\n');
     if (res.headersSent) res.destroy();
     else sendError(res, wire, 502, 'Provider relay failed');
   });
@@ -264,8 +282,10 @@ async function start(): Promise<void> {
   const probes: Probe[] = [];
   if (env) {
     for (const provider of brief.directory.providers) {
-      const probe = await probeProvider(env, { ...provider, key: process.env[provider.key_env] ?? provider.key });
-      if (probe.error) process.stderr.write(probe.error + '\n');
+      const resolvedKey = process.env[provider.key_env] ?? provider.key;
+      if (resolvedKey) knownSecrets.add(resolvedKey);
+      const probe = await probeProvider(env, { ...provider, key: resolvedKey });
+      if (probe.error) process.stderr.write(redactSecrets(probe.error, knownSecrets) + '\n');
       probes.push(probe);
     }
   }
